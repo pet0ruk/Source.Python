@@ -1288,7 +1288,8 @@ def phase_players():
     if not players:
         for name in ('players.properties', 'players.helpers', 'players.teleport',
                      'players.take_damage', 'players.client_convar_value', 'messages.send',
-                     'messages.hook_recipients', 'menus.send'):
+                     'messages.hook_recipients', 'messages.hook_native',
+                     'perf.user_message_hooks', 'menus.send'):
             skip(name, 'no bots on this game')
         skip('commands.client_command', 'no bots on this game')
         skip('memory.stack_data', 'no bots on this game')
@@ -1303,6 +1304,8 @@ def phase_players():
         check('memory.stack_data', check_stack_data)
         check('messages.send', lambda: check_messages(player))
         check('messages.hook_recipients', lambda: check_message_hook_recipients(player))
+        check('messages.hook_native', lambda: check_message_hook_native(player))
+        check('perf.user_message_hooks', lambda: check_user_message_hook_speed(player))
         check('menus.send', lambda: check_menus(player))
         if SOURCE_ENGINE == 'csgo':
             check('entities.smoke_grenade_detonate', lambda: start_smoke_detonate(player))
@@ -1466,13 +1469,22 @@ def check_message_hook_recipients(player):
     replaced, which made it unreliable). RecipientFilter.from_abstract_pointer, the copy used for
     filters without RTTI, keeps the players and flags (it used to return every player).
     UserMessage keeps its recipient filter alive: the filters here are temporaries, which crashed
-    the server in MessageEnd once the hook stopped replacing them."""
+    the server in MessageEnd once the hook stopped replacing them. Importing messages.hooks hooks
+    nothing: the engine functions are hooked when the first listener is registered."""
+    from engines.server import engine_server
     from filters.recipients import RecipientFilter
-    from memory import get_object_pointer
+    from memory import get_object_pointer, get_virtual_function
     from messages import UserMessage
     from messages import hooks
-    # the first two of these the game has (DoD:S has neither SayText2 nor HintText)
+    # the first two of these the game has (DoD:S has no SayText2)
     hooked_message, other_message = _available_messages()[:2]
+    if UserMessage.is_protobuf():
+        functions = ('SendUserMessage',)
+    else:
+        functions = ('UserMessageBegin', 'MessageEnd')
+    hooked = [name for name in functions
+              if get_virtual_function(engine_server, name).is_hooked()]
+    expect(not hooked, f'importing messages.hooks hooked {hooked}')
     if UserMessage.is_protobuf():
         hook = hooks.HookProtobufUserMessage(hooked_message.message_name)
     else:
@@ -1517,6 +1529,158 @@ def check_message_hook_recipients(player):
         result = (list(copy), copy.is_reliable(), copy.is_init_message())
         expect(result == (indexes, True, True), f'from_abstract_pointer: {result}')
     return [hooked_message.message_name, other_message.message_name]
+
+
+def _send_user_message(message, indexes, reliable=False):
+    """Send a message (a UserMessageCreator) through UserMessage, with a filter of its own."""
+    from filters.recipients import RecipientFilter
+    from messages import UserMessage
+    recipients = RecipientFilter()
+    recipients.remove_all_players()
+    recipients.merge(indexes)
+    recipients.reliable = reliable
+    user_message = UserMessage(recipients, message.message_name)
+    if user_message.is_protobuf():
+        message.protobuf(user_message.buffer, message)
+    else:
+        message.bitbuf(user_message.buffer, message)
+    user_message.send()
+
+
+def _send_show_menu_through_engine(indexes, text):
+    """Send a ShowMenu by calling the engine's functions, as another plugin does (SourceMod's
+    USERMSG_BLOCKHOOKS calls them through ENGINE_CALL, which only skips SourceHook's hooks)."""
+    from bitbuffers import BitBufferWrite
+    from engines.server import engine_server
+    from filters.recipients import RecipientFilter
+    from memory import get_object_pointer, get_virtual_function, make_object
+    from messages import UserMessage, get_message_index
+    engine = get_object_pointer(engine_server)
+    index = get_message_index('ShowMenu')
+    recipients = RecipientFilter()
+    recipients.remove_all_players()
+    recipients.merge(indexes)
+    if UserMessage.is_protobuf():
+        # only to create the protobuf message, never sent: the buffer keeps it alive
+        buffer = UserMessage(recipients, 'ShowMenu').buffer
+        buffer.set_int32('bits_valid_slots', 1)
+        buffer.set_int32('display_time', 4)
+        buffer.set_string('menu_string', text)
+        get_virtual_function(engine_server, 'SendUserMessage')(engine, recipients, index, buffer)
+        return
+
+    begin = get_virtual_function(engine_server, 'UserMessageBegin')
+    name = ('ShowMenu',) if len(begin.arguments) == 4 else ()
+    buffer = make_object(BitBufferWrite, begin(engine, recipients, index, *name))
+    buffer.write_word(1)
+    buffer.write_char(4)
+    buffer.write_byte(0)
+    buffer.write_string(text)
+    get_virtual_function(engine_server, 'MessageEnd')(engine)
+
+
+def check_message_hook_native(player):
+    """The user message hooks are native and only run Python for the hooked message types: with
+    only a ShowMenu listener, SayText2 and HintText never reach messages.hooks. A ShowMenu sent
+    through UserMessage and one sent by calling the engine's functions directly both reach the
+    listener with their recipients. Registering, unregistering and registering again a listener
+    works, and once it is unregistered ShowMenu doesn't reach messages.hooks either. A
+    UserMessage's buffer keeps the message alive (it owns a protobuf buffer)."""
+    from _messages import get_user_message_hook_count
+    from messages import ShowMenu, UserMessage, get_message_index
+    from messages import hooks
+    index = get_message_index('ShowMenu')
+    if index == -1:
+        return 'no ShowMenu'
+    if UserMessage.is_protobuf():
+        names = ('_on_send_user_message',)
+    else:
+        names = ('_on_user_message_begin', '_on_message_end')
+
+    originals = {name: getattr(hooks, name) for name in names}
+    calls = []
+
+    def counting(name):
+        def wrapper(*args):
+            calls.append(name)
+            return originals[name](*args)
+        return wrapper
+
+    seen = []
+
+    def listener(recipients, data):
+        seen.append((list(recipients), data.menu_string))
+
+    for name in names:
+        setattr(hooks, name, counting(name))
+    hook = None
+    try:
+        expect(get_user_message_hook_count(index) == 0, 'ShowMenu is already hooked')
+        for round_ in (1, 2):
+            hook = hooks.HookUserMessage('ShowMenu')
+            hook(listener)
+            expect(get_user_message_hook_count(index) == 1,
+                   f'round {round_}: count {get_user_message_hook_count(index)}')
+            del calls[:], seen[:]
+            for message in _available_messages():
+                _send_user_message(message, [player.index])
+                message.send(player.index)
+            expect(not calls, f'round {round_}: unhooked messages ran Python: {calls}')
+
+            ShowMenu(f'sp_harness {round_}').send(player.index)
+            _send_show_menu_through_engine([player.index], f'sp_harness engine {round_}')
+            expect(seen == [([player.index], f'sp_harness {round_}'),
+                            ([player.index], f'sp_harness engine {round_}')],
+                   f'round {round_}: {seen}')
+            expect(calls, f'round {round_}: ShowMenu didn\'t reach messages.hooks')
+
+            hook._unload_instance()
+            hook = None
+            expect(get_user_message_hook_count(index) == 0,
+                   f'round {round_}: count {get_user_message_hook_count(index)} after unloading')
+            del calls[:], seen[:]
+            ShowMenu('sp_harness').send(player.index)
+            expect(not calls and not seen, f'round {round_}: unhooked ShowMenu: {calls} {seen}')
+    finally:
+        if hook is not None:
+            hook._unload_instance()
+        for name, original in originals.items():
+            setattr(hooks, name, original)
+    return list(names)
+
+
+def check_user_message_hook_speed(player):
+    """Time sending 2000 messages (SayText2, or the first of TextMsg, HintText, SayText the game
+    has) to a bot (best of 3, in milliseconds): with no listener, with a listener for another
+    type (ShowMenu: the message runs no Python) and with a listener for the message's type (what
+    every message cost before the hooks were native). A measurement, not a pass/fail check."""
+    from messages import get_message_index
+    from messages import hooks
+    message = _available_messages()[0]
+
+    def best():
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            for _ in range(2000):
+                _send_user_message(message, [player.index])
+            times.append(time.perf_counter() - start)
+        return round(min(times) * 1000, 1)
+
+    results = {'message': message.message_name, 'no_listener': best()}
+    for name in ('ShowMenu', message.message_name):
+        if get_message_index(name) == -1:
+            continue
+        if hooks.UserMessage.is_protobuf():
+            hook = hooks.HookProtobufUserMessage(name)
+        else:
+            hook = hooks.HookBitBufferUserMessage(name)
+        hook(lambda *args: None)
+        try:
+            results['ShowMenu_listener' if name == 'ShowMenu' else 'own_listener'] = best()
+        finally:
+            hook._unload_instance()
+    return results
 
 
 def check_menus(player):
