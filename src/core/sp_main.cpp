@@ -50,6 +50,7 @@
 #include "edict.h"
 #include "convar.h"
 #include "utilities/call_python.h"
+#include "utilities/sp_util.h"
 #include "vphysics_interface.h"
 #include "datacache/imdlcache.h"
 #include "ivoiceserver.h"
@@ -463,7 +464,7 @@ PLUGIN_RESULT CSourcePython::ClientConnect( bool *bAllowConnect, edict_t *pEntit
 {
 	CPointer allowConnect = CPointer((uintptr_t) bAllowConnect);
 	CPointer rejectMessage = CPointer((uintptr_t) reject);
-	CALL_LISTENERS(OnClientConnect, allowConnect, ptr(pEntity), pszName, pszAddress, rejectMessage, maxrejectlen);
+	CALL_LISTENERS(OnClientConnect, allowConnect, ptr(pEntity), make_client_str(pszName), pszAddress, rejectMessage, maxrejectlen);
 	return PLUGIN_OVERRIDE;
 }
 
@@ -472,7 +473,7 @@ PLUGIN_RESULT CSourcePython::ClientConnect( bool *bAllowConnect, edict_t *pEntit
 //-----------------------------------------------------------------------------
 PLUGIN_RESULT CSourcePython::NetworkIDValidated( const char *pszUserName, const char *pszNetworkID )
 {
-	CALL_LISTENERS(OnNetworkidValidated, pszUserName, pszNetworkID);
+	CALL_LISTENERS(OnNetworkidValidated, make_client_str(pszUserName), pszNetworkID);
 	return PLUGIN_CONTINUE;
 }
 
@@ -487,7 +488,7 @@ void CSourcePython::OnQueryCvarValueFinished( QueryCvarCookie_t iCookie, edict_t
 	if (!IndexFromEdict(pPlayerEntity, iEntityIndex))
 		return;
 
-	CALL_LISTENERS(OnQueryCvarValueFinished, (int) iCookie, iEntityIndex, eStatus, pCvarName, pCvarValue);
+	CALL_LISTENERS(OnQueryCvarValueFinished, (int) iCookie, iEntityIndex, eStatus, pCvarName, make_client_str(pCvarValue));
 }
 
 //-----------------------------------------------------------------------------

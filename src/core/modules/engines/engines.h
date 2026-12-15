@@ -35,6 +35,7 @@
 #include "eiface.h"
 #include "engine/IEngineTrace.h"
 #include "iserver.h"
+#include "utilities/sp_util.h"
 
 #include ENGINE_INCLUDE_PATH(engines.h)
 
@@ -83,6 +84,13 @@ public:
 		pEngine->Con_NXPrintf(info, fmt);
 	}
 	
+	// The value is whatever the client sent: drop the bytes that aren't UTF-8 instead of raising
+	// UnicodeDecodeError.
+	static object GetClientConVarValue(IVEngineServer* pEngine, int iClientIndex, const char* szName)
+	{
+		return make_client_str(pEngine->GetClientConVarValue(iClientIndex, szName));
+	}
+
 	static QueryCvarCookie_t StartQueryCvarValue(IVEngineServer* pEngine, edict_t *pEntity, const char *pName)
 	{
 		return helpers->StartQueryCvarValue(pEntity, pName);
