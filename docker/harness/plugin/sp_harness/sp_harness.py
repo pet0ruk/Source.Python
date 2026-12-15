@@ -1450,6 +1450,15 @@ def check_messages(player):
     return sent
 
 
+def _available_messages():
+    """Messages (UserMessageCreators) of the types the game has, in this order: SayText2,
+    TextMsg, HintText, SayText."""
+    from messages import HintText, SayText, SayText2, TextMsg, get_message_index
+    return [message for message in (SayText2('sp_harness'), TextMsg('sp_harness'),
+                                    HintText('sp_harness'), SayText('sp_harness'))
+            if get_message_index(message.message_name) != -1]
+
+
 def check_message_hook_recipients(player):
     """A user message hook sees the recipients the message was sent to, with its reliable and
     init message flags; no recipients stays no recipients (it used to become every player). On
@@ -1460,12 +1469,14 @@ def check_message_hook_recipients(player):
     the server in MessageEnd once the hook stopped replacing them."""
     from filters.recipients import RecipientFilter
     from memory import get_object_pointer
-    from messages import HintText, SayText2, UserMessage
+    from messages import UserMessage
     from messages import hooks
+    # the first two of these the game has (DoD:S has neither SayText2 nor HintText)
+    hooked_message, other_message = _available_messages()[:2]
     if UserMessage.is_protobuf():
-        hook = hooks.HookProtobufUserMessage('SayText2')
+        hook = hooks.HookProtobufUserMessage(hooked_message.message_name)
     else:
-        hook = hooks.HookBitBufferUserMessage('SayText2')
+        hook = hooks.HookBitBufferUserMessage(hooked_message.message_name)
 
     seen = []
     hook(lambda recipients, *args: seen.append(
@@ -1490,12 +1501,13 @@ def check_message_hook_recipients(player):
     try:
         for indexes, reliable in (([player.index], True), ([player.index], False), ([], True)):
             del seen[:]
-            send(SayText2('sp_harness'), indexes, reliable)
+            send(hooked_message, indexes, reliable)
             expect(seen == [(indexes, reliable, False)], f'{indexes} {reliable}: {seen}')
         if not UserMessage.is_protobuf():
-            # the hook's filter is still the last SayText2's (no recipients)
-            send(HintText('sp_harness'), [player.index], True)
-            expect(list(hooks._recipients) == [], f'HintText: {list(hooks._recipients)}')
+            # the hook's filter is still the last hooked message's (no recipients)
+            send(other_message, [player.index], True)
+            expect(list(hooks._recipients) == [],
+                   f'{other_message.message_name}: {list(hooks._recipients)}')
     finally:
         hook._unload_instance()
 
@@ -1504,7 +1516,7 @@ def check_message_hook_recipients(player):
         copy = RecipientFilter.from_abstract_pointer(get_object_pointer(original))
         result = (list(copy), copy.is_reliable(), copy.is_init_message())
         expect(result == (indexes, True, True), f'from_abstract_pointer: {result}')
-    return 'protobuf' if UserMessage.is_protobuf() else 'bitbuffer'
+    return [hooked_message.message_name, other_message.message_name]
 
 
 def check_menus(player):
