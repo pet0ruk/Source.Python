@@ -112,13 +112,18 @@ public:
 	static object from_abstract_pointer(object cls, object oPtr)
 	{
 		object self = cls();
-		object add_recipient = self.attr("add_recipient");
+
+		// cls() may be RecipientFilter, whose __init__ adds every player.
+		MRecipientFilter *pSelf = extract<MRecipientFilter *>(self);
+		pSelf->RemoveAllPlayers();
 
 		IRecipientFilter *pFilter = (IRecipientFilter *)ExtractAddress(oPtr);
 		for (int i=0; i < pFilter->GetRecipientCount(); i++) {
-			add_recipient(pFilter->GetRecipientIndex(i));
+			pSelf->AddRecipient(pFilter->GetRecipientIndex(i));
 		}
 
+		pSelf->m_bReliable = pFilter->IsReliable();
+		pSelf->m_bInitMessage = pFilter->IsInitMessage();
 		return self;
 	}
 
