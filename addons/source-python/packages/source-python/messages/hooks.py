@@ -159,6 +159,27 @@ class HookUserMessage(HookUserMessageBase):
 
 
 # =============================================================================
+# >> HELPER FUNCTIONS
+# =============================================================================
+def _copy_recipients(pointer):
+    """Make ``_recipients`` a copy of the recipient filter at ``pointer``.
+
+    It gets the filter's players and its reliable and init message flags.
+    """
+    try:
+        recipients = make_object(BaseRecipientFilter, pointer)
+    except RuntimeError:
+        # Patch for issue #314
+        recipients = RecipientFilter.from_abstract_pointer(pointer)
+
+    # Not update(), which adds every player when it is given none
+    _recipients.remove_all_players()
+    _recipients.merge(recipients)
+    _recipients.reliable = recipients.is_reliable()
+    _recipients.init_message = recipients.is_init_message()
+
+
+# =============================================================================
 # >> HOOKS
 # =============================================================================
 if UserMessage.is_protobuf():
@@ -173,13 +194,8 @@ if UserMessage.is_protobuf():
         if not user_message_hooks and not protobuf_user_message_hooks:
             return
 
-        try:
-            # Replace original recipients filter
-            tmp_recipients = make_object(BaseRecipientFilter, args[1])
-        except RuntimeError:
-            # Patch for issue #314
-            tmp_recipients = RecipientFilter.from_abstract_pointer(args[1])
-        _recipients.update(*tuple(tmp_recipients), clear=True)
+        # Replace original recipients filter
+        _copy_recipients(args[1])
         args[1] = _recipients
 
         try:
@@ -217,13 +233,15 @@ if UserMessage.is_protobuf():
 else:
     @PreHook(get_virtual_function(engine_server, 'UserMessageBegin'))
     def _pre_user_message_begin(args):
-        try:
-            # Replace original recipients filter
-            tmp_recipients = make_object(BaseRecipientFilter, args[1])
-        except RuntimeError:
-            # Patch for issue #314
-            tmp_recipients = RecipientFilter.from_abstract_pointer(args[1])
-        _recipients.update(*tuple(tmp_recipients), clear=True)
+        message_index = args[2]
+
+        # Leave the messages no listener is registered for alone
+        if (not HookUserMessage.hooks[message_index] and
+                not HookBitBufferUserMessage.hooks[message_index]):
+            return
+
+        # Replace original recipients filter
+        _copy_recipients(args[1])
         args[1] = _recipients
 
     @PostHook(get_virtual_function(engine_server, 'UserMessageBegin'))

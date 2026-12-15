@@ -1288,7 +1288,7 @@ def phase_players():
     if not players:
         for name in ('players.properties', 'players.helpers', 'players.teleport',
                      'players.take_damage', 'players.client_convar_value', 'messages.send',
-                     'menus.send'):
+                     'messages.hook_recipients', 'menus.send'):
             skip(name, 'no bots on this game')
         skip('commands.client_command', 'no bots on this game')
         skip('memory.stack_data', 'no bots on this game')
@@ -1302,6 +1302,7 @@ def phase_players():
         check('players.client_convar_value', lambda: check_client_convar_value(player))
         check('memory.stack_data', check_stack_data)
         check('messages.send', lambda: check_messages(player))
+        check('messages.hook_recipients', lambda: check_message_hook_recipients(player))
         check('menus.send', lambda: check_menus(player))
         if SOURCE_ENGINE == 'csgo':
             check('entities.smoke_grenade_detonate', lambda: start_smoke_detonate(player))
@@ -1447,6 +1448,63 @@ def check_messages(player):
         message.send(player.index)
         sent.append(type(message).__name__)
     return sent
+
+
+def check_message_hook_recipients(player):
+    """A user message hook sees the recipients the message was sent to, with its reliable and
+    init message flags; no recipients stays no recipients (it used to become every player). On
+    bitbuffer games, a message type without a hook is left alone (its filter used to be
+    replaced, which made it unreliable). RecipientFilter.from_abstract_pointer, the copy used for
+    filters without RTTI, keeps the players and flags (it used to return every player).
+    UserMessage keeps its recipient filter alive: the filters here are temporaries, which crashed
+    the server in MessageEnd once the hook stopped replacing them."""
+    from filters.recipients import RecipientFilter
+    from memory import get_object_pointer
+    from messages import HintText, SayText2, UserMessage
+    from messages import hooks
+    if UserMessage.is_protobuf():
+        hook = hooks.HookProtobufUserMessage('SayText2')
+    else:
+        hook = hooks.HookBitBufferUserMessage('SayText2')
+
+    seen = []
+    hook(lambda recipients, *args: seen.append(
+        (list(recipients), recipients.is_reliable(), recipients.is_init_message())))
+
+    def recipients(indexes, reliable, init_message=False):
+        result = RecipientFilter()
+        result.remove_all_players()
+        result.merge(indexes)
+        result.reliable = reliable
+        result.init_message = init_message
+        return result
+
+    def send(message, indexes, reliable):
+        user_message = UserMessage(recipients(indexes, reliable), message.message_name)
+        if user_message.is_protobuf():
+            message.protobuf(user_message.buffer, message)
+        else:
+            message.bitbuf(user_message.buffer, message)
+        user_message.send()
+
+    try:
+        for indexes, reliable in (([player.index], True), ([player.index], False), ([], True)):
+            del seen[:]
+            send(SayText2('sp_harness'), indexes, reliable)
+            expect(seen == [(indexes, reliable, False)], f'{indexes} {reliable}: {seen}')
+        if not UserMessage.is_protobuf():
+            # the hook's filter is still the last SayText2's (no recipients)
+            send(HintText('sp_harness'), [player.index], True)
+            expect(list(hooks._recipients) == [], f'HintText: {list(hooks._recipients)}')
+    finally:
+        hook._unload_instance()
+
+    for indexes in ([player.index], []):
+        original = recipients(indexes, True, True)
+        copy = RecipientFilter.from_abstract_pointer(get_object_pointer(original))
+        result = (list(copy), copy.is_reliable(), copy.is_init_message())
+        expect(result == (indexes, True, True), f'from_abstract_pointer: {result}')
+    return 'protobuf' if UserMessage.is_protobuf() else 'bitbuffer'
 
 
 def check_menus(player):

@@ -105,7 +105,7 @@ void export_mrecipientfilter(scope _recipients)
 	CLASSMETHOD(_RecipientFilter,
 		"from_abstract_pointer",
 		&MRecipientFilter::from_abstract_pointer,
-		"Returns a new recipient filter instance filled with the indexes contained in the given IRecipientFilter pointer.\n"
+		"Returns a new recipient filter instance with the indexes and the reliable and init message flags of the given IRecipientFilter pointer.\n"
 		"\n"
 		".. note::\n"
 		"	No checks is done on the given pointer and it is assumed to be valid. Do not use this "
@@ -147,6 +147,13 @@ void export_mrecipientfilter(scope _recipients)
 	_RecipientFilter.def_readwrite("reliable",
 		&MRecipientFilter::m_bReliable,
 		"Get/set whether or not the filter is reliable.\n\n"
+		":rtype: bool"
+	);
+
+	_RecipientFilter.def_readwrite("init_message",
+		&MRecipientFilter::m_bInitMessage,
+		"Get/set whether or not the filter is for an init message (one written to the signon "
+		"buffer, which every client receives when it connects).\n\n"
 		":rtype: bool"
 	);
 

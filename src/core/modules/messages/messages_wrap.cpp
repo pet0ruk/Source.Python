@@ -66,7 +66,11 @@ DECLARE_SP_MODULE(_messages)
 //-----------------------------------------------------------------------------
 void export_user_message(scope _message)
 {
-	class_<CUserMessage> UserMessage("UserMessage", init<IRecipientFilter&, const char*>());
+	// The message keeps a reference to the recipient filter until it is sent: keep the filter
+	// alive as long as the message.
+	class_<CUserMessage> UserMessage("UserMessage",
+		init<IRecipientFilter&, const char*>()[with_custodian_and_ward<1, 2>()]
+	);
 
 	UserMessage.add_property("recipients",
 		make_function(&CUserMessage::GetRecipients, reference_existing_object_policy())
