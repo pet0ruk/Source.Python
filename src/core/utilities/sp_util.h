@@ -109,6 +109,19 @@ inline str make_str(const char* pStr, const char* szErrors = NULL)
 }
 
 //-----------------------------------------------------------------------------
+// Returns text a client sent (a convar value, a name) as a Python string, or
+// None for NULL. The bytes that aren't UTF-8 are dropped instead of raising
+// UnicodeDecodeError.
+//-----------------------------------------------------------------------------
+inline object make_client_str(const char* pStr)
+{
+	if (!pStr)
+		return object();
+
+	return make_str(pStr, "ignore");
+}
+
+//-----------------------------------------------------------------------------
 // Returns the registered python class for T.
 //-----------------------------------------------------------------------------
 template<class T>

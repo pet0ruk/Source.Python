@@ -1287,7 +1287,8 @@ def phase_players():
     players = [player for player in everyone if not player.dead] or everyone
     if not players:
         for name in ('players.properties', 'players.helpers', 'players.teleport',
-                     'players.take_damage', 'messages.send', 'menus.send'):
+                     'players.take_damage', 'players.client_convar_value', 'messages.send',
+                     'menus.send'):
             skip(name, 'no bots on this game')
         skip('commands.client_command', 'no bots on this game')
         skip('memory.stack_data', 'no bots on this game')
@@ -1298,6 +1299,7 @@ def phase_players():
         check('players.helpers', lambda: check_player_helpers(player))
         check('players.teleport', lambda: check_player_teleport(player))
         check('players.take_damage', lambda: check_take_damage(player))
+        check('players.client_convar_value', lambda: check_client_convar_value(player))
         check('memory.stack_data', check_stack_data)
         check('messages.send', lambda: check_messages(player))
         check('menus.send', lambda: check_menus(player))
@@ -1404,6 +1406,38 @@ def check_take_damage(player):
     expect(COUNTS['entity_pre_hook.on_take_damage'] > before, 'on_take_damage hook not called')
     expect(player.playerinfo.health < health, f'health {health} -> {player.playerinfo.health}')
     return f'health {health} -> {player.playerinfo.health}'
+
+
+def check_client_convar_value(player):
+    """A client convar value is whatever the client sent, and need not be UTF-8 (a client with
+    cl_language "\\xff" made every message to it raise UnicodeDecodeError).
+    get_client_convar_value drops the bytes that aren't UTF-8 and keeps the rest. The bot's value
+    is set through the engine's SetFakeClientConVarValue, called with raw bytes, which a Python
+    str can't carry."""
+    from engines.server import engine_server
+    from memory import Convention, DataType, alloc, get_function_info, get_object_pointer
+    keep = []
+
+    def c_string(data):
+        pointer = alloc(len(data) + 1)
+        for offset, byte in enumerate(data + b'\0'):
+            pointer.set_uchar(byte, offset)
+        keep.append(pointer)
+        return pointer
+
+    info = get_function_info(engine_server, 'SetFakeClientConVarValue')
+    engine = get_object_pointer(engine_server)
+    set_value = engine.make_virtual_function(
+        info.vtable_index, Convention.THISCALL, (DataType.POINTER,) * 4, DataType.VOID)
+    name = 'sp_harness_cvar'
+    results = []
+    for data, expected in ((b'caf\xc3\xa9', 'caf\xe9'), (b'sp\xffharness\xfe', 'spharness')):
+        set_value(engine, player.edict, c_string(name.encode()), c_string(data))
+        value = engine_server.get_client_convar_value(player.index, name)
+        expect(value == expected, f'{data!r} read as {value!r}')
+        expect(player.get_client_convar_value(name) == expected, 'Player')
+        results.append(value)
+    return results
 
 
 def check_messages(player):

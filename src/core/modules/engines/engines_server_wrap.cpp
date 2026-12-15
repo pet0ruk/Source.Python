@@ -319,7 +319,7 @@ static void export_engine_server(scope _server)
 		)
 
 		.def("get_client_convar_value",
-			&IVEngineServer::GetClientConVarValue,
+			&IVEngineServerExt::GetClientConVarValue,
 			"Get a convar keyvalue for specified client.",
 			args("client_index", "name")
 		)
