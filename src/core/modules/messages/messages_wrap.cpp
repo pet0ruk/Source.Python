@@ -32,6 +32,7 @@
 using namespace boost::python;
 
 #include "messages.h"
+#include "messages_hooks.h"
 #include "shake.h"
 #include "shareddefs.h"
 
@@ -47,6 +48,7 @@ void export_shake_command(scope);
 void export_hud_destination(scope);
 void export_fade_flags(scope);
 void export_constants(scope);
+void export_user_message_hooks(scope);
 
 DECLARE_SP_MODULE(_messages)
 {
@@ -58,6 +60,7 @@ DECLARE_SP_MODULE(_messages)
 	export_hud_destination(_messages);
 	export_fade_flags(_messages);
 	export_constants(_messages);
+	export_user_message_hooks(_messages);
 }
 
 
@@ -72,8 +75,10 @@ void export_user_message(scope _message)
 		init<IRecipientFilter&, const char*>()[with_custodian_and_ward<1, 2>()]
 	);
 
+	// The filter and the buffer keep the message alive: the message keeps the filter alive and
+	// owns the protobuf buffer.
 	UserMessage.add_property("recipients",
-		make_function(&CUserMessage::GetRecipients, reference_existing_object_policy())
+		make_function(&CUserMessage::GetRecipients, return_internal_reference<>())
 	);
 
 	UserMessage.add_property("message_name",
@@ -85,7 +90,7 @@ void export_user_message(scope _message)
 	);
 
 	UserMessage.add_property("buffer",
-		make_function(&CUserMessage::GetBuffer, reference_existing_object_policy())
+		make_function(&CUserMessage::GetBuffer, return_internal_reference<>())
 	);
 
 	UserMessage.def("send",
@@ -318,4 +323,45 @@ void export_fade_flags(scope _messages)
 void export_constants(scope _messages)
 {
 	_messages.attr("SCREENFADE_FRACBITS") = SCREENFADE_FRACBITS;
+}
+
+
+//-----------------------------------------------------------------------------
+// Exposes the native user message hooks (used by messages.hooks).
+//-----------------------------------------------------------------------------
+void export_user_message_hooks(scope _messages)
+{
+	def("add_user_message_hook",
+		&AddUserMessageHook,
+		"Count a listener manager of the user message type that has listeners: from now on, "
+		"messages of that type are passed to messages.hooks.",
+		args("index")
+	);
+
+	def("remove_user_message_hook",
+		&RemoveUserMessageHook,
+		"Uncount a listener manager of the user message type that has no listeners any more.",
+		args("index")
+	);
+
+	def("get_user_message_hook_count",
+		&GetUserMessageHookCount,
+		"Return the number of listener managers of the user message type that have listeners.",
+		args("index")
+	);
+
+#ifdef USE_PROTOBUF
+	def("hook_send_user_message",
+		&HookSendUserMessage,
+		"Hook IVEngineServer::SendUserMessage natively, if it isn't yet.",
+		args("send_user_message")
+	);
+#else
+	def("hook_user_message_begin",
+		&HookUserMessageBegin,
+		"Hook IVEngineServer::UserMessageBegin and IVEngineServer::MessageEnd natively, if they "
+		"aren't yet.",
+		args("user_message_begin", "message_end")
+	);
+#endif
 }

@@ -9,10 +9,6 @@
 # =============================================================================
 # >> IMPORTS
 # =============================================================================
-# Python
-#   Collections
-from collections import defaultdict
-
 # Source.Python
 #   Core
 from core import AutoUnload
@@ -28,19 +24,21 @@ from bitbuffers import BitBufferRead
 from listeners import ListenerManager
 #   Memory
 from memory import make_object
-from memory import get_object_pointer
-from memory import get_size
 from memory import get_virtual_function
-from memory.hooks import PreHook
-from memory.hooks import PostHook
 #   Messages
 from messages import UserMessage
 from messages import get_message_index
 from messages import get_message_name
 from messages.impl import get_user_message_impl
 
+from _messages import add_user_message_hook
+from _messages import remove_user_message_hook
+
 if UserMessage.is_protobuf():
     from _messages import ProtobufMessage
+    from _messages import hook_send_user_message
+else:
+    from _messages import hook_user_message_begin
 
 
 # =============================================================================
@@ -57,13 +55,44 @@ __all__ = (
 # =============================================================================
 # >> GLOBAL VARIABLES
 # =============================================================================
-_user_message_data = None
 _recipients = RecipientFilter()
 
 
 # =============================================================================
 # >> CLASSES
 # =============================================================================
+class _UserMessageListenerManager(ListenerManager):
+    """The listeners of a hook type for a user message type.
+
+    While it has listeners, the native user message hooks pass the messages
+    of that type to this module; the other messages don't run any Python.
+    """
+
+    def __init__(self, message_index):
+        """Create the listener manager of a user message type."""
+        super().__init__()
+        self.message_index = message_index
+
+    def initialize(self):
+        """Called before the first listener is registered."""
+        _hook_user_messages()
+        add_user_message_hook(self.message_index)
+
+    def finalize(self):
+        """Called after the last listener was unregistered."""
+        remove_user_message_hook(self.message_index)
+
+
+class _UserMessageHooks(dict):
+    """The listener managers of a hook type, by user message index."""
+
+    def __missing__(self, message_index):
+        """Create the listener manager of a user message type."""
+        manager = self[message_index] = _UserMessageListenerManager(
+            message_index)
+        return manager
+
+
 class HookUserMessageBase(AutoUnload):
     """Base decorator for user message hooks."""
 
@@ -105,8 +134,10 @@ class HookUserMessageBase(AutoUnload):
         if not callable(callback):
             raise ValueError('Callback must be callable.')
 
-        self.callback = callback
+        # Registering the first listener of a message type hooks the engine
+        # functions, which can raise
         self.hooks[self.message_index].register_listener(callback)
+        self.callback = callback
         return self.callback
 
     def _unload_instance(self):
@@ -128,19 +159,19 @@ class HookUserMessageBase(AutoUnload):
 class HookBitBufferUserMessage(HookUserMessageBase):
     """Decorator to register a raw user message hook for bitbuffer messages."""
 
-    hooks = defaultdict(ListenerManager)
+    hooks = _UserMessageHooks()
 
 
 class HookProtobufUserMessage(HookUserMessageBase):
     """Decorator to register a raw user message hook for protobuf messages."""
 
-    hooks = defaultdict(ListenerManager)
+    hooks = _UserMessageHooks()
 
 
 class HookUserMessage(HookUserMessageBase):
     """Decorator to register a convenient user message hook."""
 
-    hooks = defaultdict(ListenerManager)
+    hooks = _UserMessageHooks()
 
     def __init__(self, user_message):
         """Create a new user message hook.
@@ -179,124 +210,121 @@ def _copy_recipients(pointer):
     _recipients.init_message = recipients.is_init_message()
 
 
+def _hook_user_messages():
+    """Hook the engine functions that start and send user messages.
+
+    The hooks are native, and only call this module for the user message
+    types a listener is registered for. Hooking again changes nothing.
+    """
+    if UserMessage.is_protobuf():
+        hook_send_user_message(
+            get_virtual_function(engine_server, 'SendUserMessage'))
+    else:
+        hook_user_message_begin(
+            get_virtual_function(engine_server, 'UserMessageBegin'),
+            get_virtual_function(engine_server, 'MessageEnd'))
+
+
 # =============================================================================
-# >> HOOKS
+# >> CALLBACKS
 # =============================================================================
-if UserMessage.is_protobuf():
-    @PreHook(get_virtual_function(engine_server, 'SendUserMessage'))
-    def _pre_send_user_message(args):
-        message_index = args[2]
+# Called by the native hooks, only for hooked user message types.
+def _on_send_user_message(recipients_pointer, message_index, buffer_pointer):
+    """Handle a protobuf user message: IVEngineServer::SendUserMessage.
 
-        user_message_hooks = HookUserMessage.hooks[message_index]
-        protobuf_user_message_hooks = HookProtobufUserMessage.hooks[message_index]
+    :return: The recipient filter to send the message to.
+    :rtype: RecipientFilter
+    """
+    user_message_hooks = HookUserMessage.hooks[message_index]
+    protobuf_user_message_hooks = HookProtobufUserMessage.hooks[
+        message_index]
 
-        # No need to do anything behind this if no listener is registered
-        if not user_message_hooks and not protobuf_user_message_hooks:
-            return
+    # Replace original recipients filter
+    _copy_recipients(recipients_pointer)
 
-        # Replace original recipients filter
-        _copy_recipients(args[1])
-        args[1] = _recipients
+    try:
+        buffer = make_object(ProtobufMessage, buffer_pointer)
+        wrapped_from_abstract = False
+    except RuntimeError:
+        # Patch for issue #390 - UserMessage was created by another plugin.
+        buffer = ProtobufMessage.from_abstract_pointer(buffer_pointer)
+        wrapped_from_abstract = True
 
-        try:
-            buffer = make_object(ProtobufMessage, args[3])
-            wrapped_from_abstract = False
-        except RuntimeError:
-            # Patch for issue #390 - UserMessage was created by another plugin.
-            buffer = ProtobufMessage.from_abstract_pointer(args[3])
-            wrapped_from_abstract = True
+    protobuf_user_message_hooks.notify(_recipients, buffer)
 
-        protobuf_user_message_hooks.notify(_recipients, buffer)
-
-        # No need to do anything behind this if no listener is registered
-        if user_message_hooks:
-            try:
-                impl = get_user_message_impl(message_index)
-            except NotImplementedError:
-                impl = None
-
-            if impl is not None:
-                data = impl.read(buffer)
-                user_message_hooks.notify(_recipients, data)
-
-                # Update buffer if data has been changed
-                if data.has_been_changed():
-                    buffer.clear()
-                    impl.write(buffer, data)
-
-        # If we wrapped the buffer from an abstract pointer, make sure to
-        #   apply any changes that may have been made back into the original.
-        if wrapped_from_abstract:
-            buffer.parse_to_abstract_pointer(args[3])
-
-
-else:
-    @PreHook(get_virtual_function(engine_server, 'UserMessageBegin'))
-    def _pre_user_message_begin(args):
-        message_index = args[2]
-
-        # Leave the messages no listener is registered for alone
-        if (not HookUserMessage.hooks[message_index] and
-                not HookBitBufferUserMessage.hooks[message_index]):
-            return
-
-        # Replace original recipients filter
-        _copy_recipients(args[1])
-        args[1] = _recipients
-
-    @PostHook(get_virtual_function(engine_server, 'UserMessageBegin'))
-    def _post_user_message_begin(args, return_value):
-        global _user_message_data
-        _user_message_data = (args[2], return_value)
-
-    @PreHook(get_virtual_function(engine_server, 'MessageEnd'))
-    def _pre_message_end(args):
-        # This happens when we initialize our hooks, while a user message is
-        # currently being created
-        if _user_message_data is None:
-            return
-
-        message_index, buffer_write_ptr = _user_message_data
-
-        # Retrieve the ListenerManager instances
-        user_message_hooks = HookUserMessage.hooks[message_index]
-        bitbuffer_user_message_hooks = HookBitBufferUserMessage.hooks[message_index]
-
-        # No need to do anything behind this if no listener is registered
-        if not user_message_hooks and not bitbuffer_user_message_hooks:
-            return
-
-        buffer_write = make_object(BitBufferWrite, buffer_write_ptr)
-        buffer_read = BitBufferRead(buffer_write, False)
-
-        org_current_bit = buffer_write.current_bit
-
-        # For bitbuffers we need to make sure every callback starts reading and
-        # writing from the very first bit.
-        for callback in bitbuffer_user_message_hooks:
-            buffer_read.seek_to_bit(0)
-            buffer_write.seek_to_bit(0)
-            callback(_recipients, buffer_read, buffer_write)
-
-        # If none of the above callbacks wrote to the buffer, we need to restore
-        # the current_bit to the original value.
-        if buffer_write.current_bit == 0:
-            buffer_write.seek_to_bit(org_current_bit)
-
-        # No need to do anything behind this if no listener is registered
-        if not user_message_hooks:
-            return
-
+    # No need to do anything behind this if no listener is registered
+    if user_message_hooks:
         try:
             impl = get_user_message_impl(message_index)
         except NotImplementedError:
-            return
+            impl = None
 
+        if impl is not None:
+            data = impl.read(buffer)
+            user_message_hooks.notify(_recipients, data)
+
+            # Update buffer if data has been changed
+            if data.has_been_changed():
+                buffer.clear()
+                impl.write(buffer, data)
+
+    # If we wrapped the buffer from an abstract pointer, make sure to
+    #   apply any changes that may have been made back into the original.
+    if wrapped_from_abstract:
+        buffer.parse_to_abstract_pointer(buffer_pointer)
+
+    return _recipients
+
+
+def _on_user_message_begin(recipients_pointer, message_index):
+    """Start a bitbuffer user message: IVEngineServer::UserMessageBegin.
+
+    :return: The recipient filter to send the message to.
+    :rtype: RecipientFilter
+    """
+    # Replace original recipients filter
+    _copy_recipients(recipients_pointer)
+    return _recipients
+
+
+def _on_message_end(message_index, buffer_write_pointer):
+    """Handle a bitbuffer user message: IVEngineServer::MessageEnd."""
+    # Retrieve the ListenerManager instances
+    user_message_hooks = HookUserMessage.hooks[message_index]
+    bitbuffer_user_message_hooks = HookBitBufferUserMessage.hooks[
+        message_index]
+
+    buffer_write = make_object(BitBufferWrite, buffer_write_pointer)
+    buffer_read = BitBufferRead(buffer_write, False)
+
+    org_current_bit = buffer_write.current_bit
+
+    # For bitbuffers we need to make sure every callback starts reading and
+    # writing from the very first bit.
+    for callback in bitbuffer_user_message_hooks:
         buffer_read.seek_to_bit(0)
-        data = impl.read(buffer_read)
-        user_message_hooks.notify(_recipients, data)
+        buffer_write.seek_to_bit(0)
+        callback(_recipients, buffer_read, buffer_write)
 
-        # Update buffer if data has been changed
-        if data.has_been_changed():
-            buffer_write.seek_to_bit(0)
-            impl.write(buffer_write, data)
+    # If none of the above callbacks wrote to the buffer, we need to restore
+    # the current_bit to the original value.
+    if buffer_write.current_bit == 0:
+        buffer_write.seek_to_bit(org_current_bit)
+
+    # No need to do anything behind this if no listener is registered
+    if not user_message_hooks:
+        return
+
+    try:
+        impl = get_user_message_impl(message_index)
+    except NotImplementedError:
+        return
+
+    buffer_read.seek_to_bit(0)
+    data = impl.read(buffer_read)
+    user_message_hooks.notify(_recipients, data)
+
+    # Update buffer if data has been changed
+    if data.has_been_changed():
+        buffer_write.seek_to_bit(0)
+        impl.write(buffer_write, data)

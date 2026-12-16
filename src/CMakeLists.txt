@@ -367,10 +367,12 @@ Set(SOURCEPYTHON_MEMORY_MODULE_SOURCES
 # ------------------------------------------------------------------
 Set(SOURCEPYTHON_MESSAGES_MODULE_HEADERS
     core/modules/messages/messages.h
+    core/modules/messages/messages_hooks.h
 )
 
 Set(SOURCEPYTHON_MESSAGES_MODULE_SOURCES
     core/modules/messages/messages.cpp
+    core/modules/messages/messages_hooks.cpp
     core/modules/messages/messages_wrap.cpp
 )
 
